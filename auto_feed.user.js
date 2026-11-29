@@ -107,7 +107,7 @@
 // @require      https://cdnjs.cloudflare.com/ajax/libs/jqueryui/1.13.2/jquery-ui.min.js
 // @icon         https://kp.m-team.cc//favicon.ico
 // @run-at       document-end
-// @version      2.1.4.8
+// @version      2.1.4.9
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
 // @grant        GM_setValue
@@ -371,6 +371,24 @@
            必须让他们**手动重装一次**新链接；之后才会自动跟随 GitHub 更新。
         ⚠️ 以后每次发版除了升 @version，还要跑 tools/publish_auto_feed_gh.js（推送 + 清 jsDelivr 缓存），
            否则 12 小时 CDN 缓存会让更新延迟。
+
+    20261129：修复转种到 YzYY 时「MediaInfo 参数」折叠块出现两个（v2.1.4.9）：
+        现象：会员从 HHClub 转种过来，正文末尾出现两个内容完全相同的「MediaInfo 参数」折叠块
+              （实测 tid=9344，两块 Unique ID 一模一样，而源页 HTML 里该段 MediaInfo 只出现一次）。
+        根因：**追加式拼接没有幂等判断**，两道独立处理把同一段 MediaInfo 各带进正文一次 ——
+              ① 导出侧（HHClub）`raw_info.descr = descr + '[quote]' + hhMI + '[/quote]'` 是**无条件追加**，
+                 而新版 HHClub 模板没有「其他信息」块 ⇒ 上面 `descr = walkDOM(...)` 的重置分支不执行，
+                 descr 没有重置点；流程一旦进入第二次，同一段 MI 就叠两份（其他站有重置点所以不复现）；
+              ② 导入侧（YzYY 模块）把 descr 里每个「像 MediaInfo」的 [quote]/[code] 各包一个折叠块 ⇒ 忠实输出两个。
+        修复（三层，全部只影响「重复」这一种情况，单份行为零变化）：
+              A. 导出侧追加前判重：把 MI 与 descr 都做「空白折叠」后比对前 120 字符，已存在就不再追加；
+              B. 导入侧 miBlocks 去重：按「去掉空白后的全文」做键，相同 MediaInfo 只保留第一份，其余直接丢弃；
+              C. 终态兜底去重 + 空壳清理：写入编辑器前，把完全相同的 `[collapse=0,MediaInfo 参数][code]…[/code][/collapse]`
+                 只留第一份，并清掉占位符移除后残留的空折叠壳。
+        ⚠️ 注意：去重键是**全文**，两份内容不同的 MediaInfo（多版本/多碟）仍会各自保留，不会被误合并。
+        验证：node --check ✅ + `_work/bbs/test_mi_dedup.js` **11/11 PASS**
+              （单份=1、重复=1、[quote]+[code] 重复=1、两份不同=2、已带外壳=1 且无空壳、TTG 分支=1、
+                无占位符残留、图片不丢、导出侧连跑两次只 1 份、端到端=1）。
 */
 
 function decodeSiteURL() {
@@ -10405,7 +10423,19 @@ function auto_feed() {
                         if (/Unique ID\s*:|Format\s*:\s*Matroska|ID\s*:\s*\d+\s*\n\s*Format\s*:\s*(HEVC|AVC|H\.264|H\.265)/i.test(t) && /Audio/i.test(t)) hhMI = t;
                     });
                 }
-                if (hhMI) raw_info.descr = raw_info.descr + '[quote]\n' + hhMI + '\n[/quote]\n';
+                // 🔴 2026-11-29 幂等化：原实现是无条件 `descr += [quote]MI[/quote]`。
+                //   HHClub 新版模板没有「其他信息」块 ⇒ 上面 10392 的 descr 重置分支不执行，
+                //   descr 没有重置点；一旦导出流程进入第二次（页面异步/重入），同一段 MediaInfo
+                //   就被追加两份，转种到 YzYY 后会生成两个一模一样的「MediaInfo 参数」折叠块
+                //   （实测 tid=9344：两块的 Unique ID 完全相同，而源页 HTML 里只出现一次）。
+                //   故追加前先判重（按去掉空白后的前 120 字符比对）。
+                if (hhMI) {
+                    var hhMIKey = hhMI.replace(/\s+/g, ' ').trim().slice(0, 120);
+                    var hhDescrKey = (raw_info.descr || '').replace(/\s+/g, ' ');
+                    if (!hhMIKey || hhDescrKey.indexOf(hhMIKey) === -1) {
+                        raw_info.descr = raw_info.descr + '[quote]\n' + hhMI + '\n[/quote]\n';
+                    }
+                }
                 if (!raw_info.descr.match(/◎简.*?介/)) {
                     add_douban(tbody);
                 }
@@ -17862,6 +17892,7 @@ function auto_feed() {
                             var allImgs = [];
                             fullContent.replace(/\[img\]([^\[]*?)\[\/img\]/gi, function(m, url) { allImgs.push(m); });
                             var miBlocks = [];
+                            var _miSeen = {}; // 2026-11-29：完全相同的 MediaInfo 只保留第一份
                             // 同时处理 [quote] 和 [code] 包裹的 MediaInfo，统一套 collapse 折叠
                             fullContent = fullContent.replace(/\[quote\]([\s\S]*?)\[\/quote\]|\[code\]([\s\S]*?)\[\/code\]/gi, function(m, qInner, cInner) {
                                 var inner = qInner !== undefined ? qInner : cInner;
@@ -17870,6 +17901,11 @@ function auto_feed() {
                                                   (/\bRUNTIME\b/i.test(inner) && /\b(VIDEO CODEC|FRAME RATE|RESOLUTION)\b/i.test(inner)) ||
                                                   (/General Information/i.test(inner) && /视频信息|分\s*辨\s*率|音\s*轨|字\s*幕|文件大小|时\s*长/i.test(inner));
                                 if (isMediaInfo) {
+                                    // 🔴 去重键 = 去掉所有空白后的全文。同一段 MediaInfo 被源站/导出侧重复带进来时，
+                                    //    第二个及以后的副本直接丢弃（返回空串），避免生成两个一模一样的折叠块。
+                                    var _miKey = inner.replace(/\s+/g, ' ').trim();
+                                    if (Object.prototype.hasOwnProperty.call(_miSeen, _miKey)) { return ''; }
+                                    _miSeen[_miKey] = 1;
                                     miBlocks.push('[collapse=0,MediaInfo 参数]\n[code]' + inner + '[/code]\n[/collapse]');
                                     return '___MEDIAINFO_PLACEHOLDER___';
                                 }
@@ -17880,6 +17916,8 @@ function auto_feed() {
                             });
                             fullContent = fullContent.replace(/\n{3,}/g, '\n\n').trim();
                             fullContent = fullContent.replace(/___MEDIAINFO_PLACEHOLDER___\n*/g, '').replace(/\n{3,}/g, '\n\n').trim();
+                            // 占位符被抹掉后，若源站本身已带 [collapse=0,MediaInfo 参数] 外壳，会留下空壳 ⇒ 清掉
+                            fullContent = fullContent.replace(/\[collapse=0,MediaInfo 参数\]\s*\[\/collapse\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
                             if (allImgs.length > 0 && miBlocks.length > 0) {
                                 var imgSection = allImgs.join('\n');
                                 var miSection = miBlocks.join('\n\n');
@@ -17917,6 +17955,19 @@ function auto_feed() {
                                 fullContent = fullContent + '\n\n' + fallbackBlocks.join('\n\n');
                             }
                         }
+
+                        // 🔴 2026-11-29 最终兜底去重：完全相同的「MediaInfo 参数」折叠块只保留第一份。
+                        //   覆盖两种残留情形：① 源站 descr 已自带 collapse 外壳 + 模块又生成一份；
+                        //   ② 上面两条路径（重排 / 兜底）各生成一次。实测 tid=9344 就是双块。
+                        var _miOutSeen = {};
+                        fullContent = fullContent.replace(/\[collapse=0,MediaInfo 参数\]\s*\[code\]([\s\S]*?)\[\/code\]\s*\[\/collapse\]/g,
+                            function (mm, inner) {
+                                var k = inner.replace(/\s+/g, ' ').trim();
+                                if (Object.prototype.hasOwnProperty.call(_miOutSeen, k)) { return ''; }
+                                _miOutSeen[k] = 1;
+                                return mm;
+                            });
+                        fullContent = fullContent.replace(/\n{3,}/g, '\n\n').trim();
 
                         if (iframeEl && iframeEl.contentWindow && iframeEl.contentWindow.document) {
                             iframeEl.contentWindow.document.body.innerHTML = fullContent.replace(/\n/g, '<br>');
